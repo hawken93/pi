@@ -139,7 +139,10 @@ export interface AgentLoopTurnUpdate {
 	thinkingLevel?: ThinkingLevel;
 }
 
-export interface PrepareNextTurnContext extends ShouldStopAfterTurnContext {}
+export interface PrepareNextTurnContext extends ShouldStopAfterTurnContext {
+	/** Whether the completed tool batch would automatically start another provider turn. */
+	willContinue: boolean;
+}
 
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model<any>;

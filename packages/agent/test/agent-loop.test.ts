@@ -1049,10 +1049,12 @@ describe("agentLoop with AgentMessage", () => {
 		};
 		let convertedSecondTurnSystemPrompt = "";
 		let prepared = false;
+		const continuationStates: boolean[] = [];
 		const config: AgentLoopConfig = {
 			model: createModel(),
 			convertToLlm: identityConverter,
-			prepareNextTurn: async ({ context: currentContext }) => {
+			prepareNextTurn: async ({ context: currentContext, willContinue }) => {
+				continuationStates.push(willContinue);
 				if (prepared) return undefined;
 				prepared = true;
 				return {
@@ -1099,6 +1101,7 @@ describe("agentLoop with AgentMessage", () => {
 
 		expect(llmCalls).toBe(2);
 		expect(convertedSecondTurnSystemPrompt).toBe("second prompt");
+		expect(continuationStates).toEqual([true, false]);
 	});
 
 	it("should stop after the current turn when shouldStopAfterTurn returns true", async () => {

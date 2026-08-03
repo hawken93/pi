@@ -498,6 +498,35 @@ describe("Agent", () => {
 		expect(agent.state.messages).not.toContainEqual(message);
 	});
 
+	it("previews only queued messages eligible for the next request without draining them", () => {
+		const agent = new Agent({ streamFn: unusedStreamFunction });
+		const steeringOne = { role: "user" as const, content: "Steering 1", timestamp: Date.now() };
+		const steeringTwo = { role: "user" as const, content: "Steering 2", timestamp: Date.now() + 1 };
+		const followUpOne = { role: "user" as const, content: "Follow-up 1", timestamp: Date.now() + 2 };
+		const followUpTwo = { role: "user" as const, content: "Follow-up 2", timestamp: Date.now() + 3 };
+
+		agent.steer(steeringOne);
+		agent.steer(steeringTwo);
+		agent.followUp(followUpOne);
+		agent.followUp(followUpTwo);
+
+		expect(agent.peekNextQueuedMessages(true)).toEqual([steeringOne]);
+		expect(agent.peekNextQueuedMessages(false)).toEqual([steeringOne]);
+		expect(agent.peekNextQueuedMessages(false)).toEqual([steeringOne]);
+
+		agent.clearSteeringQueue();
+		expect(agent.peekNextQueuedMessages(true)).toEqual([]);
+		expect(agent.peekNextQueuedMessages(false)).toEqual([followUpOne]);
+
+		agent.followUpMode = "all";
+		expect(agent.peekNextQueuedMessages(false)).toEqual([followUpOne, followUpTwo]);
+
+		agent.steeringMode = "all";
+		agent.steer(steeringOne);
+		agent.steer(steeringTwo);
+		expect(agent.peekNextQueuedMessages(false)).toEqual([steeringOne, steeringTwo]);
+	});
+
 	it("should handle abort controller", () => {
 		const agent = new Agent({ streamFn: unusedStreamFunction });
 

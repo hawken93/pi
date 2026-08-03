@@ -136,6 +136,10 @@ class PendingMessageQueue {
 		return this.messages.length > 0;
 	}
 
+	peek(): AgentMessage[] {
+		return this.mode === "all" ? this.messages.slice() : this.messages.slice(0, 1);
+	}
+
 	drain(): AgentMessage[] {
 		if (this.mode === "all") {
 			const drained = this.messages.slice();
@@ -301,6 +305,13 @@ export class Agent {
 	/** Returns true when either queue still contains pending messages. */
 	hasQueuedMessages(): boolean {
 		return this.steeringQueue.hasItems() || this.followUpQueue.hasItems();
+	}
+
+	/** Preview queued messages eligible for the next provider request without draining them. */
+	peekNextQueuedMessages(willContinueToolChain: boolean): AgentMessage[] {
+		const steering = this.steeringQueue.peek();
+		if (steering.length > 0) return steering;
+		return willContinueToolChain ? [] : this.followUpQueue.peek();
 	}
 
 	/** Active abort signal for the current run, if any. */

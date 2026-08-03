@@ -397,6 +397,11 @@ describe("AgentSession auto-compaction queue resume", () => {
 		sessionManager.appendMessage(keptAssistant);
 		const firstKeptEntryId = sessionManager.getEntries()[0]!.id;
 		sessionManager.appendCompaction("summary", firstKeptEntryId, keptAssistant.usage.totalTokens, undefined, false);
+		const compactionEntry = sessionManager.getBranch().at(-1);
+		if (compactionEntry?.type !== "compaction") throw new Error("Expected compaction entry");
+		// Equal timestamps are intentionally ambiguous; branch order must still identify this
+		// kept usage source as pre-compaction.
+		keptAssistant.timestamp = new Date(compactionEntry.timestamp).getTime();
 
 		// Post-compaction error message
 		const errorAssistant: AssistantMessage = {
@@ -445,5 +450,66 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 		// Should NOT compact because the only usage data is from a kept pre-compaction message
 		expect(runAutoCompactionSpy).not.toHaveBeenCalled();
+	});
+
+	it("uses branch order when assistant and compaction timestamps are equal", async () => {
+		const model = session.model!;
+		const settings = settingsManager.getCompactionSettings();
+		const thresholdTokens = (model.contextWindow ?? 200_000) - settings.reserveTokens + 1;
+		const createThresholdAssistant = (timestamp: number): AssistantMessage => ({
+			role: "assistant",
+			content: [{ type: "text", text: "large response" }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: thresholdTokens,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: thresholdTokens,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp,
+		});
+
+		const preCompactionAssistant = createThresholdAssistant(Date.now());
+		sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "before compaction" }],
+			timestamp: preCompactionAssistant.timestamp - 1,
+		});
+		sessionManager.appendMessage(preCompactionAssistant);
+		const firstKeptEntryId = sessionManager.getEntries()[0]!.id;
+		sessionManager.appendCompaction("summary", firstKeptEntryId, thresholdTokens, undefined, false);
+		const compactionEntry = sessionManager.getBranch().at(-1);
+		if (compactionEntry?.type !== "compaction") throw new Error("Expected compaction entry");
+		const equalTimestamp = new Date(compactionEntry.timestamp).getTime();
+		preCompactionAssistant.timestamp = equalTimestamp;
+
+		const postCompactionAssistant = createThresholdAssistant(equalTimestamp);
+		sessionManager.appendMessage(postCompactionAssistant);
+		session.agent.state.messages = sessionManager.buildSessionContext().messages;
+
+		const runAutoCompactionSpy = vi
+			.spyOn(
+				session as unknown as {
+					_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<boolean>;
+				},
+				"_runAutoCompaction",
+			)
+			.mockResolvedValue(false);
+		const checkCompaction = (
+			session as unknown as {
+				_checkCompaction: (assistantMessage: AssistantMessage, skipAbortedCheck?: boolean) => Promise<boolean>;
+			}
+		)._checkCompaction.bind(session);
+
+		await checkCompaction(preCompactionAssistant);
+		expect(runAutoCompactionSpy).not.toHaveBeenCalled();
+
+		await checkCompaction(postCompactionAssistant);
+		expect(runAutoCompactionSpy).toHaveBeenCalledWith("threshold", false);
 	});
 });

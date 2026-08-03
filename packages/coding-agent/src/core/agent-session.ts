@@ -325,6 +325,8 @@ export class AgentSession {
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	/** Prevent post-run retries or queued continuation after required between-turn compaction fails. */
+	private _requiredInlineCompactionFailed = false;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -524,8 +526,44 @@ export class AgentSession {
 				? async (_turn: PrepareNextTurnContext, signal?: AbortSignal) => await this.agent.prepareNextTurn?.(signal)
 				: undefined);
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
-			const previousSnapshot = await previousPrepareNextTurnWithContext?.(turn, signal);
-			const previousContext = previousSnapshot?.context ?? turn.context;
+			// Budget only queued messages eligible for the immediate next request. They remain
+			// queued and are delivered normally by agent-core after this checkpoint.
+			const queuedMessages = this.agent.peekNextQueuedMessages(turn.willContinue);
+			const messagesForEstimate =
+				queuedMessages.length > 0 ? [...turn.context.messages, ...queuedMessages] : turn.context.messages;
+			const settings = this.settingsManager.getCompactionSettings();
+			const contextWindow = this.model?.contextWindow ?? 0;
+			const compactionRequired =
+				(turn.willContinue || queuedMessages.length > 0) &&
+				settings.enabled &&
+				contextWindow > 0 &&
+				shouldCompact(estimateContextTokens(messagesForEstimate).tokens, contextWindow, settings);
+			let context = turn.context;
+
+			// Compact the canonical persisted transcript before downstream preparation adds
+			// ephemeral context that compaction cannot safely summarize or reconstruct.
+			if (compactionRequired) {
+				const compactionBefore = getLatestCompactionEntry(this.sessionManager.getBranch());
+				await this._checkCompaction(turn.message, true, messagesForEstimate, signal);
+				const compactionAfter = getLatestCompactionEntry(this.sessionManager.getBranch());
+				if (compactionAfter === null || compactionAfter.id === compactionBefore?.id) {
+					this._requiredInlineCompactionFailed = true;
+					throw new Error("Auto-compaction required before the next turn, but compaction did not complete.");
+				}
+				// The loop appends future responses to its context while Agent independently appends
+				// emitted messages to state, so the two arrays must not alias after compaction.
+				context = { ...turn.context, messages: this.agent.state.messages.slice() };
+
+				// A successful compaction is the single attempt for this branch state. Proceed
+				// without another local fit check because provider token accounting is authoritative.
+				// Another compaction is valid only after a provider turn adds new session entries;
+				// prepareCompaction rejects an unchanged branch whose latest entry is compaction.
+			}
+
+			// Run existing preparation once against the canonical compacted context so its
+			// next-request-only modifications are preserved.
+			const previousSnapshot = await previousPrepareNextTurnWithContext?.({ ...turn, context }, signal);
+			const previousContext = previousSnapshot?.context ?? context;
 
 			return {
 				...previousSnapshot,
@@ -1066,6 +1104,7 @@ export class AgentSession {
 				await this.agent.continue();
 			}
 		} finally {
+			this._requiredInlineCompactionFailed = false;
 			this._systemPromptOverride = undefined;
 			this._flushPendingBashMessages();
 			await this._emitAgentSettled();
@@ -1075,11 +1114,13 @@ export class AgentSession {
 	private async _handlePostAgentRun(): Promise<boolean> {
 		const msg = this._lastAssistantMessage;
 		this._lastAssistantMessage = undefined;
+		const requiredInlineCompactionFailed = this._requiredInlineCompactionFailed;
+		this._requiredInlineCompactionFailed = false;
 		if (!msg) {
 			return false;
 		}
 
-		if (this._isRetryableError(msg) && (await this._prepareRetry(msg))) {
+		if (!requiredInlineCompactionFailed && this._isRetryableError(msg) && (await this._prepareRetry(msg))) {
 			return true;
 		}
 
@@ -1091,6 +1132,12 @@ export class AgentSession {
 				finalError: msg.errorMessage,
 			});
 			this._retryAttempt = 0;
+		}
+
+		if (requiredInlineCompactionFailed) {
+			// The prepare-hook failure is represented as a synthetic assistant message. Do not
+			// retry it or let still-queued messages bypass the failed-closed checkpoint.
+			return false;
 		}
 
 		if (await this._checkCompaction(msg)) {
@@ -1939,9 +1986,33 @@ export class AgentSession {
 		this._branchSummaryAbortController?.abort();
 	}
 
+	private _assistantPredatesCompaction(
+		assistantMessage: AssistantMessage,
+		branch: SessionEntry[],
+		compactionEntry: CompactionEntry,
+	): boolean {
+		let assistantEntryIndex = -1;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry.type === "message" && entry.message === assistantMessage) {
+				assistantEntryIndex = i;
+				break;
+			}
+		}
+
+		// Session entry order is authoritative for compaction boundaries. Message and entry
+		// timestamps both have millisecond precision, so equal timestamps cannot establish
+		// whether a response preceded or followed compaction. SessionManager retains the
+		// message object in its entry, making identity-based branch ordering unambiguous.
+		// Keep the timestamp comparison only for detached messages not present in the branch.
+		return assistantEntryIndex >= 0
+			? assistantEntryIndex < branch.lastIndexOf(compactionEntry)
+			: assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
+	}
+
 	/**
 	 * Check if compaction is needed and run it.
-	 * Called after agent_end and before prompt submission.
+	 * Called between tool turns, after agent_end, and before prompt submission.
 	 *
 	 * Two cases:
 	 * 1. Overflow: LLM returned context overflow error, remove error message from agent state, compact, auto-retry
@@ -1949,8 +2020,15 @@ export class AgentSession {
 	 *
 	 * @param assistantMessage The assistant message to check
 	 * @param skipAbortedCheck If false, include aborted messages (for pre-prompt check). Default: true
+	 * @param contextMessages Effective context for estimating usage before another provider request
+	 * @param signal Active agent-run signal when checking between turns
 	 */
-	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
+	private async _checkCompaction(
+		assistantMessage: AssistantMessage,
+		skipAbortedCheck = true,
+		contextMessages?: AgentMessage[],
+		signal?: AbortSignal,
+	): Promise<boolean> {
 		const settings = this.settingsManager.getCompactionSettings();
 		if (!settings.enabled) return false;
 
@@ -1969,9 +2047,10 @@ export class AgentSession {
 		// Skip compaction checks if this assistant message is older than the latest
 		// compaction boundary. This prevents a stale pre-compaction usage/error
 		// from retriggering compaction on the first prompt after compaction.
-		const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
+		const branch = this.sessionManager.getBranch();
+		const compactionEntry = getLatestCompactionEntry(branch);
 		const assistantIsFromBeforeCompaction =
-			compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
+			compactionEntry !== null && this._assistantPredatesCompaction(assistantMessage, branch, compactionEntry);
 		if (assistantIsFromBeforeCompaction) {
 			return false;
 		}
@@ -1984,7 +2063,9 @@ export class AgentSession {
 			const willRetry = assistantMessage.stopReason !== "stop";
 
 			if (!willRetry) {
-				return await this._runAutoCompaction("overflow", false);
+				return signal
+					? await this._runAutoCompaction("overflow", false, signal)
+					: await this._runAutoCompaction("overflow", false);
 			}
 
 			if (this._overflowRecoveryAttempted) {
@@ -2007,7 +2088,9 @@ export class AgentSession {
 			if (messages.length > 0 && messages[messages.length - 1].role === "assistant") {
 				this.agent.state.messages = messages.slice(0, -1);
 			}
-			return await this._runAutoCompaction("overflow", willRetry);
+			return signal
+				? await this._runAutoCompaction("overflow", willRetry, signal)
+				: await this._runAutoCompaction("overflow", willRetry);
 		}
 
 		// Case 2: Threshold - context is getting large
@@ -2016,7 +2099,9 @@ export class AgentSession {
 		// responses can still compact and do not reset context accounting.
 		let contextTokens: number;
 		const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
-		if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
+		if (contextMessages) {
+			contextTokens = estimateContextTokens(contextMessages).tokens;
+		} else if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
 			const messages = this.agent.state.messages;
 			const estimate = estimateContextTokens(messages);
 			if (estimate.lastUsageIndex === null) return false; // No usage data at all
@@ -2027,7 +2112,7 @@ export class AgentSession {
 			if (
 				compactionEntry &&
 				usageMsg.role === "assistant" &&
-				(usageMsg as AssistantMessage).timestamp <= new Date(compactionEntry.timestamp).getTime()
+				this._assistantPredatesCompaction(usageMsg as AssistantMessage, branch, compactionEntry)
 			) {
 				return false;
 			}
@@ -2036,7 +2121,9 @@ export class AgentSession {
 			contextTokens = directContextTokens;
 		}
 		if (shouldCompact(contextTokens, contextWindow, settings)) {
-			return await this._runAutoCompaction("threshold", false);
+			return signal
+				? await this._runAutoCompaction("threshold", false, signal)
+				: await this._runAutoCompaction("threshold", false);
 		}
 		return false;
 	}
@@ -2044,12 +2131,18 @@ export class AgentSession {
 	/**
 	 * Internal: Run auto-compaction with events.
 	 */
-	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+	private async _runAutoCompaction(
+		reason: "overflow" | "threshold",
+		willRetry: boolean,
+		parentSignal?: AbortSignal,
+	): Promise<boolean> {
 		const settings = this.settingsManager.getCompactionSettings();
 		let started = false;
+		let controller: AbortController | undefined;
+		const abortFromParent = () => controller?.abort();
 
 		try {
-			if (!this.model) {
+			if (!this.model || parentSignal?.aborted) {
 				return false;
 			}
 
@@ -2070,7 +2163,10 @@ export class AgentSession {
 			}
 
 			this._emit({ type: "compaction_start", reason });
-			this._autoCompactionAbortController = new AbortController();
+			controller = new AbortController();
+			this._autoCompactionAbortController = controller;
+			parentSignal?.addEventListener("abort", abortFromParent, { once: true });
+			if (parentSignal?.aborted) controller.abort();
 			started = true;
 
 			let extensionCompaction: CompactionResult | undefined;
@@ -2084,7 +2180,7 @@ export class AgentSession {
 					customInstructions: undefined,
 					reason,
 					willRetry,
-					signal: this._autoCompactionAbortController.signal,
+					signal: controller.signal,
 				})) as SessionBeforeCompactResult | undefined;
 
 				if (extensionResult?.cancel) {
@@ -2125,7 +2221,7 @@ export class AgentSession {
 					apiKey,
 					headers,
 					undefined,
-					this._autoCompactionAbortController.signal,
+					controller.signal,
 					this.thinkingLevel,
 					this.agent.streamFunction,
 					env,
@@ -2139,7 +2235,7 @@ export class AgentSession {
 				details = compactResult.details;
 			}
 
-			if (this._autoCompactionAbortController.signal.aborted) {
+			if (controller.signal.aborted) {
 				this._emit({
 					type: "compaction_end",
 					reason,
@@ -2194,23 +2290,28 @@ export class AgentSession {
 			// Continue once so queued messages are delivered.
 			return this.agent.hasQueuedMessages();
 		} catch (error) {
+			const aborted = controller?.signal.aborted ?? false;
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
 			if (started) {
 				this._emit({
 					type: "compaction_end",
 					reason,
 					result: undefined,
-					aborted: false,
+					aborted,
 					willRetry: false,
-					errorMessage:
-						reason === "overflow"
+					errorMessage: aborted
+						? undefined
+						: reason === "overflow"
 							? `Context overflow recovery failed: ${errorMessage}`
 							: `Auto-compaction failed: ${errorMessage}`,
 				});
 			}
 			return false;
 		} finally {
-			this._autoCompactionAbortController = undefined;
+			parentSignal?.removeEventListener("abort", abortFromParent);
+			if (this._autoCompactionAbortController === controller) {
+				this._autoCompactionAbortController = undefined;
+			}
 		}
 	}
 
